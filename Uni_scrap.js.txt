@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         series-scrap UNI v6.0
+// @name         series-scrap UNI v6.6
 // @namespace    https://viayoo.com/u0k1u0
-// @version      6.5
-// @description  Download a series as an EPUB 3 file using epubit — with a per-site preset manager, import/export and a live log window
+// @version      6.6
+// @description  Download a series as an EPUB 3 file using epubit — with a per-site preset manager, import/export, discardable chapters in review, and a live log window
 // @author       You
 // @run-at       document-end
 // @match        https://*
@@ -593,7 +593,18 @@ blockquote p {
     .ssu-cover-preview img { max-height: 90px; border-radius: 4px; border: 1px solid #ddd; }
     .ssu-empty-hint { font-size: .82em; color: #777; padding: 20px 4px; text-align: center; }
     ol.ssu-chapter-list { max-height: 220px; overflow-y: auto; border: 1px solid #eee; border-radius: 6px;
-      padding: 8px 8px 8px 26px; margin: 0 0 4px; font-size: .82em; line-height: 1.5; background: #fafafa; }
+      padding: 8px; margin: 0 0 4px; font-size: .82em; line-height: 1.5; background: #fafafa; list-style: none; }
+    ol.ssu-chapter-list li.ssu-chapter-row { display: flex; align-items: center; gap: 8px; padding: 3px 6px; border-radius: 4px; }
+    ol.ssu-chapter-list li.ssu-chapter-row:hover { background: #f0f0f0; }
+    ol.ssu-chapter-list li.ssu-chapter-row .ssu-chapter-num { flex: 0 0 2.4em; color: #999; text-align: right; font-variant-numeric: tabular-nums; }
+    ol.ssu-chapter-list li.ssu-chapter-row .ssu-chapter-title { flex: 1; overflow-wrap: anywhere; }
+    ol.ssu-chapter-list li.ssu-chapter-row.ssu-discarded .ssu-chapter-title { text-decoration: line-through; color: #999; }
+    ol.ssu-chapter-list li.ssu-chapter-row.ssu-discarded .ssu-chapter-num { color: #ccc; }
+    ol.ssu-chapter-list li.ssu-chapter-row .ssu-chapter-toggle { flex: 0 0 auto; padding: 2px 8px; font-size: .95em;
+      border-radius: 4px; border: 1px solid #ddd; background: #fff; color: #c33; cursor: pointer; line-height: 1.4; }
+    ol.ssu-chapter-list li.ssu-chapter-row .ssu-chapter-toggle:hover { background: #fdeceb; }
+    ol.ssu-chapter-list li.ssu-chapter-row.ssu-discarded .ssu-chapter-toggle { color: #0a7a2f; border-color: #cde; }
+    ol.ssu-chapter-list li.ssu-chapter-row.ssu-discarded .ssu-chapter-toggle:hover { background: #e9f7ee; }
   `;
 
   function injectStyles() {
@@ -1121,9 +1132,10 @@ blockquote p {
           </div>
 
           <div class="ssu-row" style="justify-content:space-between;">
-            <strong style="font-size:.85em;">Chapters (<span id="rm-count"></span>)</strong>
+            <strong style="font-size:.85em;">Chapters (<span id="rm-count"></span> kept<span id="rm-discard-count-wrap" style="display:none;">, <span id="rm-discard-count"></span> discarded</span>)</strong>
             <label class="ssu-checkbox-row" style="font-size:.8em;"><input id="rm-invert" type="checkbox" /> Invert order (last → first)</label>
           </div>
+          <p style="margin:0 0 6px;font-size:.76em;color:#888;">Click ✕ to discard a chapter (e.g. author's notes/ramblings) — it won't be included in the EPUB. Click ↺ to bring it back.</p>
           <ol id="rm-list" class="ssu-chapter-list"></ol>
         </div>
         <div class="ssu-modal-footer">
@@ -1143,6 +1155,8 @@ blockquote p {
       const invertBox    = box.querySelector('#rm-invert');
       const listEl       = box.querySelector('#rm-list');
       const countEl      = box.querySelector('#rm-count');
+      const discardCountEl     = box.querySelector('#rm-discard-count');
+      const discardCountWrapEl = box.querySelector('#rm-discard-count-wrap');
 
       titleInput.value = meta.title !== 'Unknown Title' ? meta.title : '';
       titleInput.placeholder = 'Title not captured — enter manually';
@@ -1168,13 +1182,37 @@ blockquote p {
       coverInput.addEventListener('input', renderCoverPreview);
 
       function renderList() {
-        countEl.textContent = list.length;
+        const keptCount = list.filter(s => !s.discarded).length;
+        const discardedCount = list.length - keptCount;
+        countEl.textContent = keptCount;
+        discardCountEl.textContent = discardedCount;
+        discardCountWrapEl.style.display = discardedCount > 0 ? '' : 'none';
+
         listEl.innerHTML = '';
-        for (const s of list) {
+        list.forEach((s, i) => {
           const li = document.createElement('li');
-          li.textContent = s.displayTitle;
+          li.className = 'ssu-chapter-row' + (s.discarded ? ' ssu-discarded' : '');
+
+          const numSpan = document.createElement('span');
+          numSpan.className = 'ssu-chapter-num';
+          numSpan.textContent = (i + 1) + '.';
+
+          const titleSpan = document.createElement('span');
+          titleSpan.className = 'ssu-chapter-title';
+          titleSpan.textContent = s.displayTitle;
+
+          const toggleBtn = document.createElement('button');
+          toggleBtn.type = 'button';
+          toggleBtn.className = 'ssu-chapter-toggle';
+          toggleBtn.title = s.discarded ? 'Restore this chapter' : 'Discard this chapter (skip in EPUB)';
+          toggleBtn.textContent = s.discarded ? '↺' : '✕';
+          toggleBtn.onclick = () => { s.discarded = !s.discarded; renderList(); };
+
+          li.appendChild(numSpan);
+          li.appendChild(titleSpan);
+          li.appendChild(toggleBtn);
           listEl.appendChild(li);
-        }
+        });
       }
       renderList();
 
@@ -1185,13 +1223,22 @@ blockquote p {
       box.querySelector('#rm-cancel').onclick = () => { cleanup(); resolve(null); };
 
       box.querySelector('#rm-start').onclick = () => {
-        list.forEach((s, i) => { s.index = i + 1; });
+        const kept = list.filter(s => !s.discarded);
+        if (kept.length === 0) {
+          Logger.warn('All chapters were discarded — nothing to scrape.');
+          return;
+        }
+        kept.forEach((s, i) => { s.index = i + 1; });
+        const discardedCount = list.length - kept.length;
+        if (discardedCount > 0) {
+          Logger.info(`Discarding ${discardedCount} chapter(s) from the review list before scraping.`);
+        }
         resolve({
           title: titleInput.value.trim() || meta.title,
           author: authorInput.value.trim() || meta.author,
           description: descInput.value.trim(),
           coverUrl: coverInput.value.trim() || null,
-          storyUrls: list,
+          storyUrls: kept,
         });
         cleanup();
       };
