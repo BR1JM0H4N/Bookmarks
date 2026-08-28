@@ -1,0 +1,1702 @@
+// ==UserScript==
+// @name         series-scrap UNI v6.0
+// @namespace    https://viayoo.com/u0k1u0
+// @version      6.5
+// @description  Download a series as an EPUB 3 file using epubit — with a per-site preset manager, import/export and a live log window
+// @author       You
+// @run-at       document-end
+// @match        https://*
+// @grant        GM_getValue
+// @grant        GM_setValue
+// @grant        GM_deleteValue
+// @grant        GM_listValues
+// @grant        GM_addStyle
+// @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      *
+// ==/UserScript==
+
+(function () {
+  'use strict';
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // DEFAULT CONFIG — template used whenever a brand-new preset is created.
+  // Everything here is now editable per-preset from the Settings UI, and
+  // every preset is saved in GM storage so it survives across sites/sessions.
+  // ══════════════════════════════════════════════════════════════════════════
+
+  const DEFAULT_CONFIG = {
+    content: {
+      includeAuthorPerChapter: true,
+      includeReadOnlineLink: true,
+      includeTitlePage: true,
+      includeAboutPage: true,
+    },
+    review: {
+      enabled: true,
+      invertByDefault: false,
+    },
+    metadata: {
+      fetchPg: false,
+      title:       ['h1[class*="_title"]', 'h1.j_bm'],
+      author:      ['a[class*="_author__title_"]', 'a.y_eU'],
+      description: ['div[class*="_synopsis"]', 'div[class*="_description"]', 'p.j_sy'],
+      coverOgImage: 'meta[property="og:image"]',
+      coverThumb:   'div[class*="_cover"] img, img[class*="_cover"]',
+    },
+    storyList: {
+      containerSelector: '[class^="_list_"]',
+      containerIndex: 2,
+      itemSelector: 'li',
+      linkSelector: 'a',
+      titleSelector: '.chapter-title',
+      excludeSelectors: ['.chapter-date'],
+    },
+    chapter: {
+      paginationLinkSelector: 'a[href*="page="]',
+      paginationParam: 'page',
+      articleSelector: 'div[class*="panel article"]',
+      paragraphSelector: 'p',
+    },
+    timing: {
+      crawlDelayMs: 2000,
+      pageDelayMs: 1500,
+    },
+    epub: {
+      language: 'en',
+      rightsPrefix: '©',
+      css: `body {
+  font-family: Georgia, "Times New Roman", serif;
+  font-size: 1em;
+  line-height: 1.7;
+  max-width: 36em;
+  margin: 0 auto;
+  padding: 2em 1.5em;
+  color: #222222;
+  text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+}
+
+h1 {
+  font-size: 1.8em;
+  font-weight: bold;
+  letter-spacing: 0.02em;
+  margin-top: 3em;
+  margin-bottom: 0.2em;
+  text-align: center;
+  line-height: 1.3;
+}
+
+h2 {
+  font-size: 1.3em;
+  font-weight: bold;
+  margin-top: 2.2em;
+  margin-bottom: 0.8em;
+  text-align: center;
+}
+
+h3 {
+  font-size: 0.95em;
+  font-weight: normal;
+  font-style: italic;
+  text-align: center;
+  color: #666666;
+  margin-top: 0;
+  margin-bottom: 2.5em;
+  letter-spacing: 0.01em;
+}
+
+p {
+  margin: 0;
+  text-align: justify;
+  hyphens: auto;
+  -webkit-hyphens: auto;
+  -moz-hyphens: auto;
+  text-indent: 1.5em;
+  orphans: 2;
+  widows: 2;
+}
+
+p + p {
+  margin-top: 0;
+}
+
+p:first-of-type,
+h1 + p,
+h2 + p,
+h3 + p,
+blockquote + p {
+  text-indent: 0;
+}
+
+/* Small caps opening for chapter starts, optional flourish */
+h3 + p:first-letter,
+h1 + p:first-letter {
+  font-size: 1.6em;
+  font-weight: bold;
+  line-height: 0.8;
+}
+
+a {
+  color: #0055aa;
+  text-decoration: none;
+}
+
+a:hover,
+a:active {
+  text-decoration: underline;
+}
+
+hr {
+  border: none;
+  border-top: 1px solid #cccccc;
+  margin: 2.5em auto;
+  width: 35%;
+}
+
+/* Scene break alternative — asterisks instead of a rule */
+.scene-break {
+  text-align: center;
+  margin: 2em 0;
+  color: #999999;
+  text-indent: 0;
+  letter-spacing: 0.5em;
+}
+
+blockquote {
+  border-left: 3px solid #aaaaaa;
+  margin: 1.5em 1em;
+  padding: 0.4em 1.2em;
+  color: #555555;
+  font-style: italic;
+}
+
+blockquote p {
+  text-indent: 0;
+}
+
+.story-source {
+  font-size: 0.8em;
+  text-align: center;
+  color: #888888;
+  margin-bottom: 2em;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+/* Front matter / title page */
+.title-page {
+  text-align: center;
+  margin-top: 6em;
+}
+
+.title-page h1 {
+  font-size: 2.2em;
+  margin-bottom: 0.5em;
+}`.trim(),
+    },
+    logging: {
+      level: 'info',
+      prefix: 'series-scrap',
+      groupPerStory: true,
+      timestamps: true,
+    },
+  };
+
+  const LIBS = {
+    jszip:  'https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js',
+    epubit: 'https://cdn.jsdelivr.net/npm/epubit/epubit.js',
+  };
+
+  function defaultDescription(count, author) {
+    return `A collection of ${count} stories by ${author}.`;
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // FIELD SCHEMA — drives the settings form. One entry per editable config
+  // path. Adding a new tweakable field only requires adding a row here.
+  // ══════════════════════════════════════════════════════════════════════════
+
+  const FIELD_SCHEMA = [
+    // --- Content -----------------------------------------------------------
+    { section: 'Content', path: 'content.includeAuthorPerChapter', label: 'Show author name under the title at the start of every chapter', type: 'checkbox' },
+    { section: 'Content', path: 'content.includeReadOnlineLink', label: 'Include "Read online" link at the start of every chapter', type: 'checkbox' },
+    { section: 'Content', path: 'content.includeTitlePage', label: 'Add a title page (book name + author) between the cover and the contents page', type: 'checkbox' },
+    { section: 'Content', path: 'content.includeAboutPage', label: 'Add an about page (description, source, author, chapters, date) after the title page', type: 'checkbox' },
+
+    // --- Review modal --------------------------------------------------------
+    { section: 'Review', path: 'review.enabled', label: 'Show review modal before scraping', type: 'checkbox' },
+    { section: 'Review', path: 'review.invertByDefault', label: 'Pre-check "invert order" (site usually lists newest first)', type: 'checkbox' },
+
+    // --- Metadata ------------------------------------------------------------
+    { section: 'Metadata', path: 'metadata.fetchPg', label: 'Re-fetch series page via hidden iframe instead of using the live DOM', type: 'checkbox' },
+    { section: 'Metadata', path: 'metadata.title', label: 'Title selectors (one per line, first match wins)', type: 'lines' },
+    { section: 'Metadata', path: 'metadata.author', label: 'Author selectors (one per line)', type: 'lines' },
+    { section: 'Metadata', path: 'metadata.description', label: 'Description selectors (one per line)', type: 'lines' },
+    { section: 'Metadata', path: 'metadata.coverOgImage', label: 'Cover image selector (og:image meta tag)', type: 'text' },
+    { section: 'Metadata', path: 'metadata.coverThumb', label: 'Cover image selector (fallback thumbnail <img>)', type: 'text' },
+
+    // --- Story list ------------------------------------------------------------
+    { section: 'Story List', path: 'storyList.containerSelector', label: 'Chapter list container selector', type: 'text' },
+    { section: 'Story List', path: 'storyList.containerIndex', label: 'Container index (which match wins, 0-based)', type: 'number' },
+    { section: 'Story List', path: 'storyList.itemSelector', label: 'Chapter item selector', type: 'text' },
+    { section: 'Story List', path: 'storyList.linkSelector', label: 'Chapter link selector', type: 'text' },
+    { section: 'Story List', path: 'storyList.titleSelector', label: 'Chapter title sub-selector (blank = use whole link text)', type: 'text-nullable' },
+    { section: 'Story List', path: 'storyList.excludeSelectors', label: 'Elements to strip before reading title (one per line, e.g. dates/badges)', type: 'lines' },
+
+    // --- Chapter page ------------------------------------------------------------
+    { section: 'Chapter Page', path: 'chapter.paginationLinkSelector', label: 'Pagination link selector', type: 'text' },
+    { section: 'Chapter Page', path: 'chapter.paginationParam', label: 'Pagination query parameter name', type: 'text' },
+    { section: 'Chapter Page', path: 'chapter.articleSelector', label: 'Article/body container selector', type: 'text' },
+    { section: 'Chapter Page', path: 'chapter.paragraphSelector', label: 'Paragraph selector inside article', type: 'text' },
+
+    // --- Timing ------------------------------------------------------------
+    { section: 'Timing', path: 'timing.crawlDelayMs', label: 'Delay between stories (ms)', type: 'number' },
+    { section: 'Timing', path: 'timing.pageDelayMs', label: 'Delay between paginated pages (ms)', type: 'number' },
+
+    // --- EPUB ------------------------------------------------------------
+    { section: 'EPUB', path: 'epub.language', label: 'Language code', type: 'text' },
+    { section: 'EPUB', path: 'epub.rightsPrefix', label: 'Rights prefix (e.g. ©)', type: 'text' },
+    { section: 'EPUB', path: 'epub.css', label: 'Stylesheet (raw CSS)', type: 'textarea' },
+
+    // --- Logging ------------------------------------------------------------
+    { section: 'Logging', path: 'logging.level', label: 'Log level', type: 'select', options: ['debug', 'info', 'warn', 'error', 'silent'] },
+    { section: 'Logging', path: 'logging.groupPerStory', label: 'Collapse each story\'s logs into a group', type: 'checkbox' },
+    { section: 'Logging', path: 'logging.timestamps', label: 'Show timestamps in logs', type: 'checkbox' },
+    { section: 'Logging', path: 'logging.prefix', label: 'Log tag prefix', type: 'text' },
+  ];
+
+  const SECTION_ORDER = ['Content', 'Review', 'Metadata', 'Story List', 'Chapter Page', 'Timing', 'EPUB', 'Logging'];
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Path get/set helpers
+  // ══════════════════════════════════════════════════════════════════════════
+
+  function getPath(obj, path) {
+    return path.split('.').reduce((o, k) => (o == null ? o : o[k]), obj);
+  }
+  function setPath(obj, path, value) {
+    const keys = path.split('.');
+    let o = obj;
+    for (let i = 0; i < keys.length - 1; i++) {
+      if (typeof o[keys[i]] !== 'object' || o[keys[i]] === null) o[keys[i]] = {};
+      o = o[keys[i]];
+    }
+    o[keys[keys.length - 1]] = value;
+  }
+  function deepClone(obj) {
+    return JSON.parse(JSON.stringify(obj));
+  }
+  function deepMerge(base, patch) {
+    const out = deepClone(base);
+    (function merge(target, src) {
+      for (const k of Object.keys(src)) {
+        if (src[k] && typeof src[k] === 'object' && !Array.isArray(src[k])) {
+          if (typeof target[k] !== 'object' || target[k] === null) target[k] = {};
+          merge(target[k], src[k]);
+        } else {
+          target[k] = src[k];
+        }
+      }
+    })(out, patch);
+    return out;
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Storage layer — GM_* with a localStorage fallback so the script still
+  // works if a manager grants storage differently.
+  // ══════════════════════════════════════════════════════════════════════════
+
+  const NS = 'ssu_';
+
+  const Store = {
+    get(key, def) {
+      try {
+        if (typeof GM_getValue === 'function') {
+          const v = GM_getValue(NS + key, undefined);
+          return v === undefined ? def : v;
+        }
+      } catch (_) {}
+      try {
+        const raw = localStorage.getItem(NS + key);
+        return raw === null ? def : JSON.parse(raw);
+      } catch (_) { return def; }
+    },
+    set(key, value) {
+      try {
+        if (typeof GM_setValue === 'function') { GM_setValue(NS + key, value); return; }
+      } catch (_) {}
+      try { localStorage.setItem(NS + key, JSON.stringify(value)); } catch (_) {}
+    },
+    delete(key) {
+      try {
+        if (typeof GM_deleteValue === 'function') { GM_deleteValue(NS + key); return; }
+      } catch (_) {}
+      try { localStorage.removeItem(NS + key); } catch (_) {}
+    },
+  };
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Preset store — { id: { name, urlPattern, config } }
+  // ══════════════════════════════════════════════════════════════════════════
+
+  const PresetStore = {
+    _cache: null,
+
+    all() {
+      if (!this._cache) this._cache = Store.get('presets', {});
+      return this._cache;
+    },
+
+    save() {
+      Store.set('presets', this._cache);
+    },
+
+    ensureSeed() {
+      const presets = this.all();
+      if (Object.keys(presets).length === 0) {
+        const id = this.makeId();
+        presets[id] = {
+          name: 'Default (edit me)',
+          urlPattern: '',
+          config: deepClone(DEFAULT_CONFIG),
+        };
+        this.save();
+        Store.set('lastPreset', id);
+      }
+    },
+
+    makeId() {
+      return 'p_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+    },
+
+    list() {
+      const presets = this.all();
+      return Object.keys(presets).map(id => ({ id, ...presets[id] }));
+    },
+
+    get(id) {
+      return this.all()[id] || null;
+    },
+
+    create(name, config) {
+      const presets = this.all();
+      const id = this.makeId();
+      presets[id] = { name: name || 'New preset', urlPattern: '', config: config ? deepClone(config) : deepClone(DEFAULT_CONFIG) };
+      this.save();
+      return id;
+    },
+
+    update(id, patch) {
+      const presets = this.all();
+      if (!presets[id]) return;
+      Object.assign(presets[id], patch);
+      this.save();
+    },
+
+    delete(id) {
+      const presets = this.all();
+      delete presets[id];
+      this.save();
+      // Clean up any site-map entries pointing at this preset.
+      const siteMap = Store.get('siteMap', {});
+      let changed = false;
+      for (const host of Object.keys(siteMap)) {
+        if (siteMap[host] === id) { delete siteMap[host]; changed = true; }
+      }
+      if (changed) Store.set('siteMap', siteMap);
+    },
+
+    rememberSite(hostname, id) {
+      const siteMap = Store.get('siteMap', {});
+      siteMap[hostname] = id;
+      Store.set('siteMap', siteMap);
+    },
+
+    forgetSite(hostname) {
+      const siteMap = Store.get('siteMap', {});
+      delete siteMap[hostname];
+      Store.set('siteMap', siteMap);
+    },
+
+    siteMap() {
+      return Store.get('siteMap', {});
+    },
+
+    /** Best-guess preset id for the current page. */
+    resolveActiveId() {
+      const siteMap = this.siteMap();
+      if (siteMap[location.hostname] && this.get(siteMap[location.hostname])) {
+        return siteMap[location.hostname];
+      }
+      // Try urlPattern regex matches.
+      const candidates = this.list().filter(p => {
+        if (!p.urlPattern) return false;
+        try { return new RegExp(p.urlPattern).test(location.href); } catch (_) { return false; }
+      });
+      if (candidates.length === 1) return candidates[0].id;
+
+      const last = Store.get('lastPreset', null);
+      if (last && this.get(last)) return last;
+
+      const first = this.list()[0];
+      return first ? first.id : null;
+    },
+  };
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Logger — mirrors to the browser console AND to the in-page log window.
+  // ══════════════════════════════════════════════════════════════════════════
+
+  const LogPanel = { push: null }; // wired up once the UI exists
+
+  const Logger = (() => {
+    const LEVELS = { debug: 0, info: 1, warn: 2, error: 3, silent: 4 };
+    let cfg = { level: 'info', prefix: 'series-scrap', groupPerStory: true, timestamps: true };
+
+    function setConfig(loggingCfg) { cfg = { ...cfg, ...loggingCfg }; }
+
+    function ts() {
+      if (!cfg.timestamps) return '';
+      return new Date().toISOString().split('T')[1].replace('Z', '') + ' ';
+    }
+
+    function emit(level, args) {
+      const threshold = LEVELS[cfg.level] ?? LEVELS.info;
+      if (LEVELS[level] < threshold) return;
+      const method = level === 'debug' ? 'log' : level;
+      const text = args.map(a => (a instanceof Error ? a.message : (typeof a === 'object' ? JSON.stringify(a) : String(a)))).join(' ');
+      const tag = `[${cfg.prefix}] ${ts()}${level.toUpperCase()}`;
+      const color = { debug: '#888', info: '#0af', warn: '#e6a700', error: '#e33' }[level];
+      try {
+        console[method](
+          `%c${tag}%c ${text}`,
+          `color:${color};font-weight:700;`,
+          `color:${color};font-weight:${level === 'warn' || level === 'error' ? '600' : '400'};`
+        );
+      } catch (_) {}
+      if (typeof LogPanel.push === 'function') LogPanel.push(level, `${ts()}${text}`);
+    }
+
+    return {
+      setConfig,
+      debug: (...a) => emit('debug', a),
+      info:  (...a) => emit('info', a),
+      warn:  (...a) => emit('warn', a),
+      error: (...a) => emit('error', a),
+      group(label) {
+        const threshold = LEVELS[cfg.level] ?? LEVELS.info;
+        if (LEVELS.info < threshold) return () => {};
+        if (cfg.groupPerStory) console.groupCollapsed(`[${cfg.prefix}] ${label}`);
+        if (typeof LogPanel.push === 'function') LogPanel.push('info', `── ${label} ──`);
+        return () => { if (cfg.groupPerStory) console.groupEnd(); };
+      },
+    };
+  })();
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Shared styles for all injected UI
+  // ══════════════════════════════════════════════════════════════════════════
+
+  const UI_CSS = `
+    .ssu-toolbar { position: fixed; right: 18px; bottom: 18px; z-index: 999997;
+      display: flex; flex-direction: column; gap: 10px; align-items: flex-end;
+      font-family: system-ui, -apple-system, sans-serif; }
+    .ssu-fab { border: none; cursor: pointer; padding: 8px 14px; border-radius: 20px;
+      font-size: 12px; font-weight: 700; display: flex; align-items: center; gap: 6px;
+      box-shadow: 0 3px 12px rgba(0,0,0,0.25); transition: transform .15s ease; color: #fff; white-space: nowrap; }
+    .ssu-fab:hover { transform: scale(1.05); }
+    .ssu-fab.ssu-main { background: linear-gradient(135deg, #4cafef, #0066cc); font-size: 13px; padding: 9px 16px; }
+    .ssu-fab.ssu-gear { background: #444; }
+    .ssu-fab.ssu-log { background: #2e7d32; position: relative; }
+    .ssu-fab .ssu-badge { position: absolute; top: -6px; right: -6px; background: #e33; color: #fff;
+      font-size: 10px; font-weight: 700; border-radius: 8px; min-width: 16px; height: 16px;
+      display: flex; align-items: center; justify-content: center; padding: 0 3px; }
+    .ssu-mode-btn { border: none; cursor: pointer; padding: 8px 14px; border-radius: 20px;
+      font-size: 12px; font-weight: 700; color: #fff; background: #6a3fd6; white-space: nowrap;
+      box-shadow: 0 3px 12px rgba(0,0,0,0.25); transition: transform .15s ease, background .2s ease; }
+    .ssu-mode-btn:hover { transform: scale(1.05); }
+    .ssu-mode-btn.ssu-mode-single { background: #d67a1f; }
+    .ssu-status-pill { max-width: 260px; background: #111; color: #eee; font-size: 11px;
+      padding: 5px 10px; border-radius: 12px; opacity: 0.9; text-align: right;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+    .ssu-overlay { position: fixed; inset: 0; background: rgba(0,0,0,0.55); z-index: 999998;
+      display: flex; align-items: center; justify-content: center;
+      font-family: system-ui, -apple-system, sans-serif; }
+    .ssu-modal { background: #fff; color: #111; width: min(720px, 94vw); max-height: 88vh;
+      display: flex; flex-direction: column; border-radius: 12px; box-shadow: 0 12px 45px rgba(0,0,0,0.4); overflow: hidden; }
+    .ssu-modal-header { padding: 16px 20px 12px; border-bottom: 1px solid #eee; display: flex;
+      align-items: center; justify-content: space-between; gap: 10px; }
+    .ssu-modal-header h2 { margin: 0; font-size: 1.15em; }
+    .ssu-modal-body { padding: 16px 20px; overflow-y: auto; flex: 1; }
+    .ssu-modal-footer { padding: 12px 20px; border-top: 1px solid #eee; display: flex;
+      justify-content: space-between; gap: 8px; align-items: center; }
+
+    .ssu-btn { padding: 7px 14px; border-radius: 6px; border: 1px solid #ccc; background: #f5f5f5;
+      cursor: pointer; font-size: .85em; color: #222; }
+    .ssu-btn:hover { background: #ececec; }
+    .ssu-btn.ssu-primary { background: #0066cc; border-color: #0066cc; color: #fff; font-weight: 600; }
+    .ssu-btn.ssu-primary:hover { background: #0057ad; }
+    .ssu-btn.ssu-danger { background: #fff; border-color: #e33; color: #e33; }
+    .ssu-btn.ssu-danger:hover { background: #fdeceb; }
+    .ssu-btn:disabled { opacity: .5; cursor: not-allowed; }
+
+    .ssu-row { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-bottom: 10px; }
+    .ssu-field-label { display: block; font-size: .78em; font-weight: 600; margin-bottom: 4px; color: #333; }
+    .ssu-input, .ssu-select, .ssu-textarea { width: 100%; padding: 6px 8px; box-sizing: border-box;
+      border: 1px solid #ccc; border-radius: 4px; font-size: .88em; font-family: inherit; }
+    .ssu-textarea { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .8em; resize: vertical; }
+    .ssu-field { margin-bottom: 12px; }
+    .ssu-field-note { font-size: .72em; color: #888; margin-top: 2px; }
+    .ssu-checkbox-row { display: flex; align-items: center; gap: 8px; }
+    .ssu-checkbox-row input { width: auto; }
+
+    .ssu-tabs { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 14px; border-bottom: 1px solid #eee; padding-bottom: 10px; }
+    .ssu-tab { padding: 5px 11px; border-radius: 14px; font-size: .78em; background: #f2f2f2;
+      cursor: pointer; border: 1px solid transparent; color: #444; }
+    .ssu-tab.active { background: #e6f0ff; border-color: #99c2ff; color: #0055aa; font-weight: 600; }
+    .ssu-section { display: none; }
+    .ssu-section.active { display: block; }
+
+    .ssu-preset-bar { display: flex; gap: 8px; align-items: center; margin-bottom: 14px; flex-wrap: wrap; }
+    .ssu-preset-bar select { flex: 1; min-width: 140px; }
+
+    .ssu-log-panel { position: fixed; right: 18px; bottom: 66px; width: min(420px, 92vw); height: min(340px, 60vh);
+      background: #12151a; color: #d8dee6; border-radius: 10px; box-shadow: 0 10px 40px rgba(0,0,0,0.45);
+      display: none; flex-direction: column; z-index: 999997; font-family: system-ui, -apple-system, sans-serif;
+      overflow: hidden; }
+    .ssu-log-panel.open { display: flex; }
+    .ssu-log-header { display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding: 8px 10px; background: #1c2129; border-bottom: 1px solid #2a2f38; }
+    .ssu-log-header strong { font-size: .82em; }
+    .ssu-log-controls { display: flex; gap: 6px; align-items: center; }
+    .ssu-log-controls select { font-size: .72em; background: #262b34; color: #d8dee6; border: 1px solid #333; border-radius: 4px; padding: 2px 4px; }
+    .ssu-log-controls button { font-size: .72em; background: #262b34; color: #d8dee6; border: 1px solid #333;
+      border-radius: 4px; padding: 3px 7px; cursor: pointer; }
+    .ssu-log-controls button:hover { background: #303643; }
+    .ssu-log-body { flex: 1; overflow-y: auto; padding: 6px 10px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: .75em; line-height: 1.5; }
+    .ssu-log-line { white-space: pre-wrap; word-break: break-word; padding: 3px 6px; border-bottom: 1px solid #1c2028;
+      border-radius: 3px; margin: 1px 0; display: flex; gap: 6px; }
+    .ssu-log-line .ssu-log-badge { flex: 0 0 auto; font-weight: 800; font-size: .68em; letter-spacing: .03em;
+      padding: 1px 5px; border-radius: 3px; height: fit-content; }
+    .ssu-log-line.lvl-debug { color: #9aa4b2; }
+    .ssu-log-line.lvl-debug .ssu-log-badge { background: #2a2f38; color: #9aa4b2; }
+    .ssu-log-line.lvl-info  { color: #bfe3ff; }
+    .ssu-log-line.lvl-info  .ssu-log-badge { background: #133a5c; color: #7fc4ff; }
+    .ssu-log-line.lvl-warn  { color: #ffe1a3; background: rgba(230,167,0,0.10); }
+    .ssu-log-line.lvl-warn  .ssu-log-badge { background: #5c4300; color: #ffcc66; }
+    .ssu-log-line.lvl-error { color: #ffb3b3; background: rgba(227,51,51,0.14); }
+    .ssu-log-line.lvl-error .ssu-log-badge { background: #5c1414; color: #ff7a7a; }
+
+    .ssu-cover-preview { min-height: 2px; margin-top: 6px; }
+    .ssu-cover-preview img { max-height: 90px; border-radius: 4px; border: 1px solid #ddd; }
+    .ssu-empty-hint { font-size: .82em; color: #777; padding: 20px 4px; text-align: center; }
+    ol.ssu-chapter-list { max-height: 220px; overflow-y: auto; border: 1px solid #eee; border-radius: 6px;
+      padding: 8px 8px 8px 26px; margin: 0 0 4px; font-size: .82em; line-height: 1.5; background: #fafafa; }
+  `;
+
+  function injectStyles() {
+    try {
+      if (typeof GM_addStyle === 'function') { GM_addStyle(UI_CSS); return; }
+    } catch (_) {}
+    const style = document.createElement('style');
+    style.textContent = UI_CSS;
+    document.head.appendChild(style);
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Log window
+  // ══════════════════════════════════════════════════════════════════════════
+
+  function buildLogPanel() {
+    const panel = document.createElement('div');
+    panel.className = 'ssu-log-panel';
+    panel.innerHTML = `
+      <div class="ssu-log-header">
+        <strong>📋 Log</strong>
+        <div class="ssu-log-controls">
+          <select id="ssu-log-filter">
+            <option value="debug">debug+</option>
+            <option value="info" selected>info+</option>
+            <option value="warn">warn+</option>
+            <option value="error">error only</option>
+          </select>
+          <button id="ssu-log-clear">Clear</button>
+          <button id="ssu-log-close">✕</button>
+        </div>
+      </div>
+      <div class="ssu-log-body" id="ssu-log-body"></div>
+    `;
+    document.body.appendChild(panel);
+
+    const body = panel.querySelector('#ssu-log-body');
+    const filter = panel.querySelector('#ssu-log-filter');
+    const LEVELS = { debug: 0, info: 1, warn: 2, error: 3 };
+    const entries = []; // { level, text }
+    const MAX_ENTRIES = 800;
+
+    function makeLine(level, text) {
+      const div = document.createElement('div');
+      div.className = `ssu-log-line lvl-${level}`;
+      const badge = document.createElement('span');
+      badge.className = 'ssu-log-badge';
+      badge.textContent = level.toUpperCase();
+      const msg = document.createElement('span');
+      msg.textContent = text;
+      div.appendChild(badge);
+      div.appendChild(msg);
+      return div;
+    }
+
+    function render() {
+      const min = LEVELS[filter.value] ?? 0;
+      body.innerHTML = '';
+      const frag = document.createDocumentFragment();
+      for (const e of entries) {
+        if (LEVELS[e.level] < min) continue;
+        frag.appendChild(makeLine(e.level, e.text));
+      }
+      body.appendChild(frag);
+      body.scrollTop = body.scrollHeight;
+    }
+
+    LogPanel.push = (level, text) => {
+      entries.push({ level, text });
+      if (entries.length > MAX_ENTRIES) entries.splice(0, entries.length - MAX_ENTRIES);
+      const min = LEVELS[filter.value] ?? 0;
+      if (LEVELS[level] >= min) {
+        body.appendChild(makeLine(level, text));
+        body.scrollTop = body.scrollHeight;
+        while (body.children.length > MAX_ENTRIES) body.removeChild(body.firstChild);
+      }
+    };
+
+    filter.addEventListener('change', render);
+    panel.querySelector('#ssu-log-clear').addEventListener('click', () => { entries.length = 0; render(); });
+    panel.querySelector('#ssu-log-close').addEventListener('click', () => panel.classList.remove('open'));
+
+    return panel;
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Settings modal — preset manager + config form
+  // ══════════════════════════════════════════════════════════════════════════
+
+  function openSettingsModal(activeId, onApply) {
+    const overlay = document.createElement('div');
+    overlay.className = 'ssu-overlay';
+
+    const modal = document.createElement('div');
+    modal.className = 'ssu-modal';
+    overlay.appendChild(modal);
+    document.body.appendChild(overlay);
+
+    let currentId = activeId && PresetStore.get(activeId) ? activeId : (PresetStore.list()[0] || {}).id;
+    let workingConfig = currentId ? deepClone(PresetStore.get(currentId).config) : deepClone(DEFAULT_CONFIG);
+
+    modal.innerHTML = `
+      <div class="ssu-modal-header">
+        <h2>⚙ Site Presets</h2>
+        <button class="ssu-btn" id="ssu-close-x">✕</button>
+      </div>
+      <div class="ssu-modal-body">
+        <div class="ssu-preset-bar">
+          <select id="ssu-preset-select"></select>
+          <button class="ssu-btn" id="ssu-new-preset" title="New preset from defaults">+ New</button>
+          <button class="ssu-btn" id="ssu-dup-preset" title="Duplicate current preset">⧉ Duplicate</button>
+          <button class="ssu-btn ssu-danger" id="ssu-del-preset" title="Delete current preset">🗑 Delete</button>
+        </div>
+
+        <div class="ssu-field">
+          <label class="ssu-field-label">Preset name</label>
+          <input class="ssu-input" id="ssu-preset-name" type="text" />
+        </div>
+        <div class="ssu-field">
+          <label class="ssu-field-label">Auto-match URL pattern (regex, optional)</label>
+          <input class="ssu-input" id="ssu-preset-pattern" type="text" placeholder="e.g. ^https://example\\.com/series/" />
+          <div class="ssu-field-note">If exactly one preset's pattern matches the current page, it's auto-selected next visit. "Remember this site" below is a more reliable manual pin.</div>
+        </div>
+        <div class="ssu-row">
+          <label class="ssu-checkbox-row"><input type="checkbox" id="ssu-remember-site" /> Remember: always use this preset on <strong>${escapeHtmlLocal(location.hostname)}</strong></label>
+        </div>
+
+        <div class="ssu-tabs" id="ssu-tabs"></div>
+        <div id="ssu-sections"></div>
+
+        <hr style="border:none;border-top:1px solid #eee;margin:18px 0 14px;" />
+        <div class="ssu-row" style="justify-content:space-between;">
+          <strong style="font-size:.85em;">Import / Export</strong>
+          <div style="display:flex;gap:8px;">
+            <button class="ssu-btn" id="ssu-export-current">Export current</button>
+            <button class="ssu-btn" id="ssu-export-all">Export all</button>
+            <button class="ssu-btn" id="ssu-import">Import…</button>
+            <input type="file" id="ssu-import-file" accept="application/json" style="display:none;" />
+          </div>
+        </div>
+      </div>
+      <div class="ssu-modal-footer">
+        <button class="ssu-btn" id="ssu-cancel">Cancel</button>
+        <button class="ssu-btn ssu-primary" id="ssu-save">Save &amp; Use This Preset</button>
+      </div>
+    `;
+
+    const presetSelect = modal.querySelector('#ssu-preset-select');
+    const nameInput = modal.querySelector('#ssu-preset-name');
+    const patternInput = modal.querySelector('#ssu-preset-pattern');
+    const rememberBox = modal.querySelector('#ssu-remember-site');
+    const tabsEl = modal.querySelector('#ssu-tabs');
+    const sectionsEl = modal.querySelector('#ssu-sections');
+
+    function refreshPresetSelect() {
+      presetSelect.innerHTML = '';
+      for (const p of PresetStore.list()) {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = p.name;
+        if (p.id === currentId) opt.selected = true;
+        presetSelect.appendChild(opt);
+      }
+    }
+
+    function loadPresetIntoForm(id) {
+      const preset = PresetStore.get(id);
+      if (!preset) return;
+      currentId = id;
+      workingConfig = deepClone(preset.config);
+      nameInput.value = preset.name;
+      patternInput.value = preset.urlPattern || '';
+      rememberBox.checked = PresetStore.siteMap()[location.hostname] === id;
+      renderForm();
+    }
+
+    // Build tabs + sections once; re-render just updates values.
+    let activeSection = SECTION_ORDER[0];
+
+    function buildTabsAndSections() {
+      tabsEl.innerHTML = '';
+      sectionsEl.innerHTML = '';
+      for (const section of SECTION_ORDER) {
+        const tab = document.createElement('div');
+        tab.className = 'ssu-tab' + (section === activeSection ? ' active' : '');
+        tab.textContent = section;
+        tab.onclick = () => { activeSection = section; buildTabsAndSections(); };
+        tabsEl.appendChild(tab);
+
+        const sec = document.createElement('div');
+        sec.className = 'ssu-section' + (section === activeSection ? ' active' : '');
+        sec.dataset.section = section;
+        for (const field of FIELD_SCHEMA.filter(f => f.section === section)) {
+          sec.appendChild(buildFieldEl(field));
+        }
+        sectionsEl.appendChild(sec);
+      }
+    }
+
+    function buildFieldEl(field) {
+      const wrap = document.createElement('div');
+      wrap.className = 'ssu-field';
+      const value = getPath(workingConfig, field.path);
+
+      if (field.type === 'checkbox') {
+        wrap.innerHTML = `<label class="ssu-checkbox-row"><input type="checkbox" data-path="${field.path}" /> ${field.label}</label>`;
+        wrap.querySelector('input').checked = !!value;
+        wrap.querySelector('input').addEventListener('change', e => setPath(workingConfig, field.path, e.target.checked));
+        return wrap;
+      }
+
+      const label = document.createElement('label');
+      label.className = 'ssu-field-label';
+      label.textContent = field.label;
+      wrap.appendChild(label);
+
+      if (field.type === 'lines') {
+        const ta = document.createElement('textarea');
+        ta.className = 'ssu-textarea';
+        ta.rows = 3;
+        ta.dataset.path = field.path;
+        ta.value = Array.isArray(value) ? value.join('\n') : '';
+        ta.addEventListener('input', () => {
+          setPath(workingConfig, field.path, ta.value.split('\n').map(s => s.trim()).filter(Boolean));
+        });
+        wrap.appendChild(ta);
+      } else if (field.type === 'textarea') {
+        const ta = document.createElement('textarea');
+        ta.className = 'ssu-textarea';
+        ta.rows = 8;
+        ta.dataset.path = field.path;
+        ta.value = value || '';
+        ta.addEventListener('input', () => setPath(workingConfig, field.path, ta.value));
+        wrap.appendChild(ta);
+      } else if (field.type === 'select') {
+        const sel = document.createElement('select');
+        sel.className = 'ssu-select';
+        sel.dataset.path = field.path;
+        for (const opt of field.options) {
+          const o = document.createElement('option');
+          o.value = opt; o.textContent = opt;
+          if (opt === value) o.selected = true;
+          sel.appendChild(o);
+        }
+        sel.addEventListener('change', () => setPath(workingConfig, field.path, sel.value));
+        wrap.appendChild(sel);
+      } else if (field.type === 'number') {
+        const inp = document.createElement('input');
+        inp.type = 'number';
+        inp.className = 'ssu-input';
+        inp.dataset.path = field.path;
+        inp.value = value ?? 0;
+        inp.addEventListener('input', () => setPath(workingConfig, field.path, Number(inp.value)));
+        wrap.appendChild(inp);
+      } else if (field.type === 'text-nullable') {
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'ssu-input';
+        inp.dataset.path = field.path;
+        inp.value = value || '';
+        inp.addEventListener('input', () => setPath(workingConfig, field.path, inp.value.trim() || null));
+        wrap.appendChild(inp);
+      } else {
+        const inp = document.createElement('input');
+        inp.type = 'text';
+        inp.className = 'ssu-input';
+        inp.dataset.path = field.path;
+        inp.value = value ?? '';
+        inp.addEventListener('input', () => setPath(workingConfig, field.path, inp.value));
+        wrap.appendChild(inp);
+      }
+      return wrap;
+    }
+
+    function renderForm() {
+      buildTabsAndSections();
+    }
+
+    // --- Wire up preset bar buttons ------------------------------------------
+
+    presetSelect.addEventListener('change', () => loadPresetIntoForm(presetSelect.value));
+
+    modal.querySelector('#ssu-new-preset').onclick = () => {
+      const id = PresetStore.create('New preset', DEFAULT_CONFIG);
+      refreshPresetSelect();
+      presetSelect.value = id;
+      loadPresetIntoForm(id);
+    };
+
+    modal.querySelector('#ssu-dup-preset').onclick = () => {
+      if (!currentId) return;
+      const p = PresetStore.get(currentId);
+      const id = PresetStore.create(p.name + ' (copy)', workingConfig);
+      refreshPresetSelect();
+      presetSelect.value = id;
+      loadPresetIntoForm(id);
+    };
+
+    modal.querySelector('#ssu-del-preset').onclick = () => {
+      if (!currentId) return;
+      const p = PresetStore.get(currentId);
+      if (!confirm(`Delete preset "${p.name}"? This cannot be undone.`)) return;
+      PresetStore.delete(currentId);
+      const remaining = PresetStore.list();
+      if (remaining.length === 0) {
+        const seedId = PresetStore.create('Default (edit me)', DEFAULT_CONFIG);
+        refreshPresetSelect();
+        presetSelect.value = seedId;
+        loadPresetIntoForm(seedId);
+      } else {
+        refreshPresetSelect();
+        presetSelect.value = remaining[0].id;
+        loadPresetIntoForm(remaining[0].id);
+      }
+    };
+
+    // --- Import / export ------------------------------------------------------
+
+    function downloadJSON(obj, filename) {
+      const blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url; a.download = filename;
+      document.body.appendChild(a); a.click(); document.body.removeChild(a);
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    }
+
+    modal.querySelector('#ssu-export-current').onclick = () => {
+      if (!currentId) return;
+      const p = { name: nameInput.value.trim() || 'preset', urlPattern: patternInput.value.trim(), config: workingConfig };
+      downloadJSON({ ssuPresetExport: true, version: 1, presets: { [currentId]: p } },
+        `series-scrap-preset-${(p.name || 'preset').replace(/\W+/g, '_')}.json`);
+    };
+
+    modal.querySelector('#ssu-export-all').onclick = () => {
+      downloadJSON({ ssuPresetExport: true, version: 1, presets: PresetStore.all() }, 'series-scrap-presets-all.json');
+    };
+
+    const fileInput = modal.querySelector('#ssu-import-file');
+    modal.querySelector('#ssu-import').onclick = () => fileInput.click();
+    fileInput.addEventListener('change', async () => {
+      const file = fileInput.files[0];
+      fileInput.value = '';
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const data = JSON.parse(text);
+        const incoming = data.presets || (data.config ? { [PresetStore.makeId()]: data } : null);
+        if (!incoming) throw new Error('No presets found in file.');
+        const presets = PresetStore.all();
+        let imported = 0;
+        for (const [, preset] of Object.entries(incoming)) {
+          if (!preset || !preset.config) continue;
+          const newId = PresetStore.makeId();
+          presets[newId] = {
+            name: preset.name || 'Imported preset',
+            urlPattern: preset.urlPattern || '',
+            config: deepMerge(DEFAULT_CONFIG, preset.config),
+          };
+          imported++;
+        }
+        PresetStore.save();
+        refreshPresetSelect();
+        Logger.info(`Imported ${imported} preset(s) from ${file.name}.`);
+        alert(`Imported ${imported} preset(s).`);
+        if (imported > 0) {
+          const last = PresetStore.list().slice(-1)[0];
+          presetSelect.value = last.id;
+          loadPresetIntoForm(last.id);
+        }
+      } catch (e) {
+        Logger.error('Import failed:', e.message);
+        alert('Import failed: ' + e.message);
+      }
+    });
+
+    // --- Save / cancel ------------------------------------------------------
+
+    function close() { document.body.removeChild(overlay); }
+
+    modal.querySelector('#ssu-close-x').onclick = close;
+    modal.querySelector('#ssu-cancel').onclick = close;
+    overlay.addEventListener('click', e => { if (e.target === overlay) close(); });
+
+    modal.querySelector('#ssu-save').onclick = () => {
+      if (!currentId) return;
+      PresetStore.update(currentId, {
+        name: nameInput.value.trim() || 'Untitled preset',
+        urlPattern: patternInput.value.trim(),
+        config: workingConfig,
+      });
+      if (rememberBox.checked) PresetStore.rememberSite(location.hostname, currentId);
+      else if (PresetStore.siteMap()[location.hostname] === currentId) PresetStore.forgetSite(location.hostname);
+
+      Store.set('lastPreset', currentId);
+      Logger.info(`Preset "${nameInput.value.trim()}" saved and set active.`);
+      close();
+      if (typeof onApply === 'function') onApply(currentId);
+    };
+
+    // --- Init ------------------------------------------------------------
+
+    if (!currentId) {
+      const id = PresetStore.create('Default (edit me)', DEFAULT_CONFIG);
+      currentId = id;
+      workingConfig = deepClone(DEFAULT_CONFIG);
+    }
+    refreshPresetSelect();
+    loadPresetIntoForm(currentId);
+  }
+
+  function escapeHtmlLocal(str) {
+    return String(str).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Floating toolbar
+  // ══════════════════════════════════════════════════════════════════════════
+
+  let ACTIVE_PRESET_ID = null;
+  let CURRENT_MODE = Store.get('lastMode', 'series'); // 'series' | 'single'
+
+  function activeConfig() {
+    const preset = ACTIVE_PRESET_ID && PresetStore.get(ACTIVE_PRESET_ID);
+    return preset ? preset.config : deepClone(DEFAULT_CONFIG);
+  }
+
+  function buildToolbar() {
+    if (document.getElementById('ssu-toolbar')) return;
+
+    const bar = document.createElement('div');
+    bar.className = 'ssu-toolbar';
+    bar.id = 'ssu-toolbar';
+    bar.innerHTML = `
+      <div class="ssu-status-pill" id="ssu-status-pill" style="display:none;"></div>
+      <button class="ssu-mode-btn" id="ssu-mode-btn" title="Toggle between scraping a whole series or just this one page"></button>
+      <button class="ssu-fab ssu-log" id="ssu-log-fab" title="Show log">📋 Log</button>
+      <button class="ssu-fab ssu-gear" id="ssu-gear-fab" title="Site presets / settings">⚙ Presets</button>
+      <button class="ssu-fab ssu-main" id="ssu-download-fab" title="Download EPUB">⬇ Download</button>
+    `;
+    document.body.appendChild(bar);
+
+    const modeBtn = bar.querySelector('#ssu-mode-btn');
+    function renderModeBtn() {
+      const isSingle = CURRENT_MODE === 'single';
+      modeBtn.textContent = isSingle ? '📄 Single story' : '📚 Whole series';
+      modeBtn.classList.toggle('ssu-mode-single', isSingle);
+      modeBtn.title = isSingle
+        ? 'Single-story mode: downloads only the current page as one chapter. Click to switch to whole-series mode.'
+        : 'Whole-series mode: scrapes the chapter list from this page. Click to switch to single-story mode.';
+    }
+    modeBtn.onclick = () => {
+      CURRENT_MODE = CURRENT_MODE === 'single' ? 'series' : 'single';
+      Store.set('lastMode', CURRENT_MODE);
+      renderModeBtn();
+      Logger.info(`Switched to ${CURRENT_MODE === 'single' ? 'single-story' : 'whole-series'} mode.`);
+    };
+    renderModeBtn();
+
+    const logPanel = buildLogPanel();
+    bar.querySelector('#ssu-log-fab').onclick = () => logPanel.classList.toggle('open');
+
+    bar.querySelector('#ssu-gear-fab').onclick = () => {
+      openSettingsModal(ACTIVE_PRESET_ID, (newId) => {
+        ACTIVE_PRESET_ID = newId;
+        Logger.setConfig(activeConfig().logging);
+      });
+    };
+
+    bar.querySelector('#ssu-download-fab').onclick = async () => {
+      const btn = bar.querySelector('#ssu-download-fab');
+      const pill = bar.querySelector('#ssu-status-pill');
+      pill.style.display = 'block';
+      btn.disabled = true;
+      try {
+        await loadScript(LIBS.jszip);
+        await loadScript(LIBS.epubit);
+        await mainProcess(msg => { pill.textContent = msg; });
+      } finally {
+        btn.disabled = false;
+      }
+    };
+
+    Logger.info('Toolbar ready. Click ⚙ to review or create a preset for this site.');
+  }
+
+  function loadScript(url) {
+    return new Promise((resolve, reject) => {
+      if (document.querySelector(`script[src="${url}"]`)) { resolve(); return; }
+      const s = document.createElement('script');
+      s.src = url;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error(`Failed to load: ${url}`));
+      document.head.appendChild(s);
+    });
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Review modal (pre-scrape) — unchanged in spirit from v4.5
+  // ══════════════════════════════════════════════════════════════════════════
+
+  function showReviewModal(meta, storyUrls, reviewCfg) {
+    return new Promise((resolve) => {
+      let list = storyUrls.slice();
+
+      const overlay = document.createElement('div');
+      overlay.className = 'ssu-overlay';
+
+      const box = document.createElement('div');
+      box.className = 'ssu-modal';
+      box.style.width = 'min(560px, 92vw)';
+
+      box.innerHTML = `
+        <div class="ssu-modal-header"><h2>Review before scraping</h2></div>
+        <div class="ssu-modal-body">
+          <p style="margin:0 0 14px;font-size:.8em;color:#666;">Fix anything that wasn't captured correctly, then start.</p>
+
+          <div class="ssu-field"><label class="ssu-field-label">Title</label><input id="rm-title" type="text" class="ssu-input" /></div>
+          <div class="ssu-field"><label class="ssu-field-label">Author</label><input id="rm-author" type="text" class="ssu-input" /></div>
+          <div class="ssu-field"><label class="ssu-field-label">Description</label><textarea id="rm-desc" rows="3" class="ssu-textarea"></textarea></div>
+          <div class="ssu-field">
+            <label class="ssu-field-label">Cover image URL</label>
+            <input id="rm-cover" type="text" class="ssu-input" />
+            <div id="rm-cover-preview" class="ssu-cover-preview"></div>
+          </div>
+
+          <div class="ssu-row" style="justify-content:space-between;">
+            <strong style="font-size:.85em;">Chapters (<span id="rm-count"></span>)</strong>
+            <label class="ssu-checkbox-row" style="font-size:.8em;"><input id="rm-invert" type="checkbox" /> Invert order (last → first)</label>
+          </div>
+          <ol id="rm-list" class="ssu-chapter-list"></ol>
+        </div>
+        <div class="ssu-modal-footer">
+          <button class="ssu-btn" id="rm-cancel">Cancel</button>
+          <button class="ssu-btn ssu-primary" id="rm-start">Start Scrape</button>
+        </div>
+      `;
+
+      overlay.appendChild(box);
+      document.body.appendChild(overlay);
+
+      const titleInput   = box.querySelector('#rm-title');
+      const authorInput  = box.querySelector('#rm-author');
+      const descInput    = box.querySelector('#rm-desc');
+      const coverInput   = box.querySelector('#rm-cover');
+      const coverPreview = box.querySelector('#rm-cover-preview');
+      const invertBox    = box.querySelector('#rm-invert');
+      const listEl       = box.querySelector('#rm-list');
+      const countEl      = box.querySelector('#rm-count');
+
+      titleInput.value = meta.title !== 'Unknown Title' ? meta.title : '';
+      titleInput.placeholder = 'Title not captured — enter manually';
+      authorInput.value = meta.author !== 'Unknown Author' ? meta.author : '';
+      authorInput.placeholder = 'Author not captured — enter manually';
+      descInput.value = meta.description || '';
+      descInput.placeholder = 'No description captured — optional';
+      coverInput.value = meta.coverUrl || '';
+      coverInput.placeholder = 'No cover found — paste an image URL, optional';
+      invertBox.checked = !!reviewCfg.invertByDefault;
+      if (invertBox.checked) list = list.slice().reverse();
+
+      function renderCoverPreview() {
+        coverPreview.innerHTML = '';
+        const url = coverInput.value.trim();
+        if (!url) return;
+        const img = document.createElement('img');
+        img.src = url;
+        img.onerror = () => { coverPreview.innerHTML = '<span style="color:#c33;font-size:.78em;">Could not load this image URL</span>'; };
+        coverPreview.appendChild(img);
+      }
+      renderCoverPreview();
+      coverInput.addEventListener('input', renderCoverPreview);
+
+      function renderList() {
+        countEl.textContent = list.length;
+        listEl.innerHTML = '';
+        for (const s of list) {
+          const li = document.createElement('li');
+          li.textContent = s.displayTitle;
+          listEl.appendChild(li);
+        }
+      }
+      renderList();
+
+      invertBox.addEventListener('change', () => { list = list.slice().reverse(); renderList(); });
+
+      function cleanup() { document.body.removeChild(overlay); }
+
+      box.querySelector('#rm-cancel').onclick = () => { cleanup(); resolve(null); };
+
+      box.querySelector('#rm-start').onclick = () => {
+        list.forEach((s, i) => { s.index = i + 1; });
+        resolve({
+          title: titleInput.value.trim() || meta.title,
+          author: authorInput.value.trim() || meta.author,
+          description: descInput.value.trim(),
+          coverUrl: coverInput.value.trim() || null,
+          storyUrls: list,
+        });
+        cleanup();
+      };
+    });
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Main scraping process — same engine as v4.5, driven by activeConfig()
+  // ══════════════════════════════════════════════════════════════════════════
+
+  async function mainProcess(setStatus) {
+    const cfg = activeConfig();
+    Logger.setConfig(cfg.logging);
+    setStatus = setStatus || (() => {});
+
+    try {
+      let mainHtml;
+      if (cfg.metadata.fetchPg) {
+        setStatus('Fetching series page…');
+        mainHtml = await fetchViaIframe(window.location.href);
+      } else {
+        setStatus('Reading series page…');
+        mainHtml = document.documentElement.outerHTML;
+      }
+
+      const mainDoc = new DOMParser().parseFromString(mainHtml, 'text/html');
+
+      const metadata = extractMetadata(mainDoc, cfg);
+      Logger.info(`Title: "${metadata.title}" | Author: "${metadata.author}"`);
+
+      let scrapedStoryUrls;
+      if (CURRENT_MODE === 'single') {
+        Logger.info('Single-story mode: treating the current page as the only chapter.');
+        const fallbackTitle = metadata.title !== 'Unknown Title' ? metadata.title : (document.title || 'Chapter 1');
+        scrapedStoryUrls = [{ href: window.location.href, displayTitle: fallbackTitle, index: 1 }];
+      } else {
+        scrapedStoryUrls = extractStoryUrls(mainDoc, cfg);
+        if (scrapedStoryUrls.length === 0) {
+          setStatus('No stories found');
+          Logger.warn('Story list selector matched nothing — check the Story List tab in Settings, or switch to Single story mode if this page is a chapter, not a series index.');
+          return;
+        }
+        Logger.info(`Found ${scrapedStoryUrls.length} stories`);
+      }
+
+      let title, author, description, coverUrl, storyUrls;
+
+      if (cfg.review.enabled) {
+        setStatus('Waiting for review…');
+        const review = await showReviewModal(metadata, scrapedStoryUrls, cfg.review);
+        if (!review) {
+          setStatus('Cancelled');
+          Logger.info('Scrape cancelled by user at review step.');
+          return;
+        }
+        ({ title, author, description, coverUrl, storyUrls } = review);
+        Logger.info(`Proceeding with "${title}" by ${author} — ${storyUrls.length} chapters.`);
+      } else {
+        ({ title, author, description, coverUrl } = metadata);
+        storyUrls = scrapedStoryUrls;
+      }
+
+      const book = new EBook({
+        title,
+        author,
+        language:    cfg.epub.language,
+        description: description || defaultDescription(storyUrls.length, author),
+        date:        new Date().toISOString().split('T')[0],
+        rights:      `${cfg.epub.rightsPrefix} ${author}`,
+      });
+
+      book.addCSS('style.css', cfg.epub.css);
+
+     if (coverUrl) {
+  try {
+    setStatus('Fetching cover image…');
+
+    let blob = null;
+
+    // ─────────────────────────────────────────────
+    // 1. Normal fetch()
+    // ─────────────────────────────────────────────
+    try {
+      const resp = await fetch(coverUrl, {
+        credentials: 'include'
+      });
+
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} ${resp.statusText}`);
+      }
+
+      blob = await resp.blob();
+
+      Logger.debug('Cover fetched using fetch().');
+    }
+
+    // ─────────────────────────────────────────────
+    // 2. GM_xmlhttpRequest fallback
+    // ─────────────────────────────────────────────
+    catch (fetchError) {
+      Logger.warn(
+        'Normal fetch failed:',
+        fetchError?.message || fetchError
+      );
+
+      setStatus('Trying alternate cover fetch…');
+
+      blob = await new Promise((resolve, reject) => {
+
+        GM_xmlhttpRequest({
+          method: 'GET',
+          url: coverUrl,
+
+          responseType: 'blob',
+
+          // Sometimes servers care about these
+          headers: {
+            'Accept': 'image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8',
+            'Referer': location.href
+          },
+
+          timeout: 15000,
+
+          onload: response => {
+
+            Logger.debug(
+              'GM cover response:',
+              response.status,
+              response.statusText,
+              response.finalUrl
+            );
+
+            if (
+              response.status >= 200 &&
+              response.status < 300 &&
+              response.response
+            ) {
+              resolve(response.response);
+            } else {
+              reject(
+                new Error(
+                  `GM HTTP ${response.status} ${response.statusText}`
+                )
+              );
+            }
+          },
+
+          onerror: error => {
+            Logger.warn('GM onerror:', error);
+            reject(new Error('GM network error'));
+          },
+
+          ontimeout: () => {
+            reject(new Error('GM request timed out'));
+          },
+
+          onabort: () => {
+            reject(new Error('GM request aborted'));
+          }
+        });
+
+      });
+
+      Logger.debug('Cover fetched using GM_xmlhttpRequest.');
+    }
+
+    // ─────────────────────────────────────────────
+    // Add cover
+    // ─────────────────────────────────────────────
+    if (blob) {
+
+      const mimeType =
+        blob.type ||
+        'image/jpeg';
+
+      const ext =
+        mimeType.includes('png')
+          ? 'png'
+          : mimeType.includes('webp')
+            ? 'webp'
+            : 'jpg';
+
+      book.setCover(
+        blob,
+        mimeType,
+        `cover.${ext}`,
+        {
+          asPage: true,
+          altText: `Cover of ${title}`
+        }
+      );
+
+      Logger.debug(
+        `Cover image added (${mimeType}, ${blob.size} bytes).`
+      );
+    }
+
+  } catch (e) {
+
+    Logger.warn(
+      'Cover fetch failed completely, skipping:',
+      e?.message || e
+    );
+
+  }
+
+} else {
+
+  Logger.debug(
+    'No cover URL found (check Metadata selectors in Settings).'
+  );
+
+}
+
+
+
+
+      if (cfg.content.includeTitlePage) {
+        setStatus('Adding title page…');
+        try {
+          book.addChapter('Title Page', buildTitlePageHtml(title, author), { css: ['style.css'] });
+          Logger.debug('Title page added.');
+        } catch (e) {
+          Logger.warn('Could not add title page:', e.message || e);
+        }
+      }
+
+      if (cfg.content.includeAboutPage) {
+        setStatus('Adding about page…');
+        try {
+          let sourceHost;
+          try { sourceHost = new URL(window.location.href).hostname; } catch (_) { sourceHost = window.location.hostname; }
+          const aboutHtml = buildAboutPageHtml({
+            title,
+            author,
+            description: description || '',
+            sourceUrl: window.location.href,
+            sourceHost,
+            chapterCount: storyUrls.length,
+            generatedDate: new Date().toISOString().split('T')[0],
+          });
+          book.addChapter('About This Book', aboutHtml, { css: ['style.css'] });
+          Logger.debug('About page added.');
+        } catch (e) {
+          Logger.warn('Could not add about page:', e.message || e);
+        }
+      }
+
+      book.addTOCPage({ title: 'Contents', css: ['style.css'] });
+
+      for (const story of storyUrls) {
+        setStatus(`Processing ${story.index} / ${storyUrls.length} — ${story.displayTitle}`);
+        const endGroup = Logger.group(`Story ${story.index}: ${story.displayTitle}`);
+        Logger.debug(`URL: ${story.href}`);
+
+        try {
+          const chapterBody = await processStory(story.href, cfg);
+
+          if (chapterBody) {
+            const header = [
+              `<h1>${escapeHtml(story.displayTitle)}</h1>`,
+              cfg.content.includeAuthorPerChapter
+                ? `<h3>${escapeHtml(author)}</h3>`
+                : '',
+              cfg.content.includeReadOnlineLink
+                ? `<p class="story-source"><a href="${story.href}">Read online</a></p>`
+                : '',
+              `<hr/>`,
+            ].join('\n');
+
+            book.addChapter(story.displayTitle, header + '\n' + chapterBody, { css: ['style.css'] });
+            Logger.debug('Chapter added.');
+          } else {
+            Logger.warn(`Empty content for story ${story.index}, skipped. Check Chapter Page > Article selector.`);
+          }
+
+          await sleep(cfg.timing.crawlDelayMs);
+        } catch (err) {
+          Logger.error(`Failed on story ${story.index}:`, err.message || err);
+        } finally {
+          endGroup();
+        }
+      }
+
+      setStatus('Generating EPUB…');
+      const safeTitle = title.replace(/[^\w\s-]/g, '').trim().replace(/\s+/g, '_');
+      await book.download(`${safeTitle}.epub`);
+
+      setStatus('Downloaded ✅');
+      Logger.info('Done!');
+
+    } catch (err) {
+      Logger.error('Fatal error:', err.message || err);
+      setStatus('Error — check log');
+    }
+  }
+
+  function fetchViaIframe(url) {
+    return new Promise((resolve, reject) => {
+      const iframe = document.createElement('iframe');
+      iframe.style.cssText = 'display:none;width:0;height:0;border:0;';
+      iframe.src = url;
+
+      const cleanup = () => { try { document.body.removeChild(iframe); } catch (_) {} };
+
+      iframe.onload = () => {
+        try {
+          const html = iframe.contentDocument.documentElement.outerHTML;
+          cleanup();
+          resolve(html);
+        } catch (e) {
+          cleanup();
+          reject(new Error(`iframe read error for ${url}: ${e.message}`));
+        }
+      };
+      iframe.onerror = () => { cleanup(); reject(new Error(`iframe load failed: ${url}`)); };
+
+      document.body.appendChild(iframe);
+    });
+  }
+
+  function firstMatch(doc, selectors) {
+    for (const sel of selectors) {
+      const el = doc.querySelector(sel);
+      if (el) return el;
+    }
+    return null;
+  }
+
+  function extractMetadata(doc, cfg) {
+    const titleEl = firstMatch(doc, cfg.metadata.title);
+    const authorEl = firstMatch(doc, cfg.metadata.author);
+    const descEl = firstMatch(doc, cfg.metadata.description);
+
+    const title       = titleEl?.textContent.trim()  || 'Unknown Title';
+    const author      = authorEl?.textContent.trim() || 'Unknown Author';
+    const description = descEl?.textContent.trim()   || '';
+
+    const ogImage  = doc.querySelector(cfg.metadata.coverOgImage)?.getAttribute('content');
+    const thumbImg = doc.querySelector(cfg.metadata.coverThumb)?.src;
+    const coverUrl = ogImage || thumbImg || null;
+
+    if (!titleEl)  Logger.warn('Title selector matched nothing — update it in Settings > Metadata.');
+    if (!authorEl) Logger.warn('Author selector matched nothing — update it in Settings > Metadata.');
+
+    return { title, author, description, coverUrl };
+  }
+
+  function extractStoryUrls(doc, cfg) {
+    const { containerSelector, containerIndex, itemSelector, linkSelector } = cfg.storyList;
+    const listEl = doc.querySelectorAll(containerSelector)[containerIndex];
+    if (!listEl) {
+      Logger.warn(`No element at index ${containerIndex} for selector "${containerSelector}".`);
+      return [];
+    }
+
+    const stories = [];
+    listEl.querySelectorAll(itemSelector).forEach((li, index) => {
+      const link = li.querySelector(linkSelector);
+      if (!link) return;
+      stories.push({ href: link.href, displayTitle: extractChapterTitle(link, cfg), index: index + 1 });
+    });
+
+    return stories;
+  }
+
+  function extractChapterTitle(link, cfg) {
+    const { titleSelector, excludeSelectors } = cfg.storyList;
+
+    if (titleSelector) {
+      const titleEl = link.querySelector(titleSelector);
+      if (titleEl) return titleEl.textContent.trim();
+      Logger.debug(`titleSelector "${titleSelector}" matched nothing in a chapter link, falling back.`);
+    }
+
+    if (excludeSelectors && excludeSelectors.length) {
+      const clone = link.cloneNode(true);
+      clone.querySelectorAll(excludeSelectors.join(',')).forEach(el => el.remove());
+      return clone.textContent.trim();
+    }
+
+    return link.textContent.trim();
+  }
+
+  async function processStory(url, cfg) {
+    try {
+      const html = await fetchViaIframe(url);
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+
+      let maxPage = 1;
+      const paramRegex = new RegExp(`[?&]${cfg.chapter.paginationParam}=(\\d+)`);
+      doc.querySelectorAll(cfg.chapter.paginationLinkSelector).forEach(a => {
+        const match = a.getAttribute('href')?.match(paramRegex);
+        if (match) maxPage = Math.max(maxPage, parseInt(match[1], 10));
+      });
+
+      const pageUrls = [url];
+      for (let p = 2; p <= maxPage; p++) {
+        const sep = url.includes('?') ? '&' : '?';
+        pageUrls.push(`${url}${sep}${cfg.chapter.paginationParam}=${p}`);
+      }
+      Logger.info(maxPage > 1 ? `Pagination: ${maxPage} pages detected for this story.` : 'Pagination: single page (no pagination links found).');
+
+      let content = '';
+      for (let i = 0; i < pageUrls.length; i++) {
+        const pageUrl = pageUrls[i];
+        if (pageUrls.length > 1) Logger.info(`Fetching page ${i + 1} / ${pageUrls.length}: ${pageUrl}`);
+        const pageHtml = await fetchViaIframe(pageUrl);
+        if (pageHtml) {
+          const pageDoc = new DOMParser().parseFromString(pageHtml, 'text/html');
+          content += extractArticleContent(pageDoc, cfg);
+        }
+        if (pageUrls.length > 1) await sleep(cfg.timing.pageDelayMs);
+      }
+
+      return content || null;
+    } catch (err) {
+      Logger.error(`processStory error for ${url}:`, err.message || err);
+      return null;
+    }
+  }
+
+  function extractArticleContent(doc, cfg) {
+    let html = '';
+    doc.querySelectorAll(cfg.chapter.articleSelector).forEach(div => {
+      div.querySelectorAll(cfg.chapter.paragraphSelector).forEach(p => {
+        const text = p.textContent.trim();
+        if (text.length > 0) html += p.outerHTML + '\n';
+      });
+    });
+    return html;
+  }
+
+  function escapeHtml(str) {
+    return str.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  }
+
+  function buildTitlePageHtml(title, author) {
+    return `
+      <div style="min-height:70vh;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;padding:3em 1.5em;">
+        <div style="width:56px;height:3px;background:#0066cc;margin-bottom:1.6em;"></div>
+        <h1 style="font-size:2.1em;font-weight:700;line-height:1.3;margin:0 0 0.5em;font-family:Georgia,'Times New Roman',serif;">${escapeHtml(title)}</h1>
+        <div style="width:36px;height:2px;background:#ccc;margin:1.1em 0;"></div>
+        <p style="font-size:1.05em;font-style:italic;color:#555;margin:0.6em 0 0;font-family:Georgia,'Times New Roman',serif;">by ${escapeHtml(author)}</p>
+      </div>
+    `.trim();
+  }
+
+  function buildAboutPageHtml({ title, author, description, sourceUrl, sourceHost, chapterCount, generatedDate }) {
+    const rows = [
+      ['Author', escapeHtml(author)],
+      ['Chapters', escapeHtml(String(chapterCount))],
+      ['Source', `<a href="${sourceUrl}" style="color:#0055aa;text-decoration:none;">${escapeHtml(sourceHost)}</a>`],
+      ['Compiled on', escapeHtml(generatedDate)],
+    ];
+    const rowsHtml = rows.map(([label, value]) => `
+      <div style="display:flex;gap:1em;padding:0.55em 0;border-bottom:1px solid #eee;">
+        <div style="flex:0 0 34%;font-size:0.75em;letter-spacing:.05em;text-transform:uppercase;color:#888;font-weight:700;">${label}</div>
+        <div style="flex:1;font-size:0.92em;color:#222;word-break:break-word;">${value}</div>
+      </div>
+    `).join('\n');
+
+    return `
+      <div style="padding:2.5em 1.5em;max-width:34em;margin:0 auto;">
+        <h2 style="font-size:1.3em;font-weight:700;text-align:center;margin:0 0 0.3em;font-family:Georgia,'Times New Roman',serif;">About This Book</h2>
+        <div style="width:36px;height:2px;background:#ccc;margin:0.8em auto 1.6em;"></div>
+        ${description ? `<p style="font-size:0.95em;line-height:1.7;color:#333;margin:0 0 1.6em;font-style:italic;text-align:center;">${escapeHtml(description)}</p>` : ''}
+        <div style="border-top:1px solid #eee;">
+          ${rowsHtml}
+        </div>
+      </div>
+    `.trim();
+  }
+
+  function sleep(ms) {
+    return new Promise(resolve => setTimeout(resolve, ms));
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
+  // Init
+  // ══════════════════════════════════════════════════════════════════════════
+
+  function init() {
+    injectStyles();
+    PresetStore.ensureSeed();
+    ACTIVE_PRESET_ID = PresetStore.resolveActiveId();
+    Logger.setConfig(activeConfig().logging);
+    buildToolbar();
+
+    try {
+      if (typeof GM_registerMenuCommand === 'function') {
+        GM_registerMenuCommand('series-scrap: Open site presets', () => {
+          openSettingsModal(ACTIVE_PRESET_ID, (id) => {
+            ACTIVE_PRESET_ID = id;
+            Logger.setConfig(activeConfig().logging);
+          });
+        });
+      }
+    } catch (_) {}
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', init);
+  } else {
+    init();
+  }
+
+})();
