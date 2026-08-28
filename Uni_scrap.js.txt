@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         series-scrap UNI v6.6
 // @namespace    https://viayoo.com/u0k1u0
-// @version      6.6
+// @version      6.7
 // @description  Download a series as an EPUB 3 file using epubit — with a per-site preset manager, import/export, discardable chapters in review, and a live log window
 // @author       You
 // @run-at       document-end
@@ -607,13 +607,29 @@ blockquote p {
     ol.ssu-chapter-list li.ssu-chapter-row.ssu-discarded .ssu-chapter-toggle:hover { background: #e9f7ee; }
   `;
 
+  const UI_STYLE_ID = 'ssu-injected-style';
+
   function injectStyles() {
+    // Guard against duplicate injection if this runs more than once (e.g. after
+    // an SPA route change wipes the previous <style> tag out of <head>).
+    if (document.getElementById(UI_STYLE_ID)) return;
     try {
-      if (typeof GM_addStyle === 'function') { GM_addStyle(UI_CSS); return; }
+      if (typeof GM_addStyle === 'function') {
+        const styleEl = GM_addStyle(UI_CSS);
+        if (styleEl && styleEl.setAttribute) styleEl.setAttribute('id', UI_STYLE_ID);
+        else ensureStyleTagFallback(); // GM_addStyle didn't return the element on this engine
+        return;
+      }
     } catch (_) {}
+    ensureStyleTagFallback();
+  }
+
+  function ensureStyleTagFallback() {
+    if (document.getElementById(UI_STYLE_ID)) return;
     const style = document.createElement('style');
+    style.id = UI_STYLE_ID;
     style.textContent = UI_CSS;
-    document.head.appendChild(style);
+    (document.head || document.documentElement).appendChild(style);
   }
 
   // ══════════════════════════════════════════════════════════════════════════
@@ -1718,6 +1734,77 @@ blockquote p {
   }
 
   // ══════════════════════════════════════════════════════════════════════════
+  // SPA-navigation resilience
+  //
+  // Some sites swap chapter content (and sometimes rebuild <head>/<body>)
+  // without a full page reload, e.g. clicking "next ›" just does a
+  // history.pushState() + in-place DOM patch. Since init() (and therefore
+  // injectStyles()/buildToolbar()) only naturally fires once per real page
+  // load, our injected <style> tag or toolbar can get silently dropped when
+  // the site rebuilds parts of the document, leaving the toolbar looking
+  // unstyled/broken until a hard refresh re-runs init() from scratch.
+  //
+  // ensureUiPresent() re-injects/re-builds anything missing. It's cheap and
+  // idempotent (both injectStyles() and buildToolbar() already no-op if
+  // their element already exists), so it's safe to call frequently.
+  // ══════════════════════════════════════════════════════════════════════════
+
+  function ensureUiPresent() {
+    injectStyles();
+    buildToolbar();
+  }
+
+  function watchForSpaNavigation() {
+    // 1) Catch client-side route changes driven by the History API.
+    const notifyRouteChange = () => {
+      // Give the site's own router a moment to finish patching the DOM
+      // before we check/re-inject, rather than racing it.
+      setTimeout(ensureUiPresent, 50);
+    };
+
+    try {
+      const wrap = (fnName) => {
+        const original = history[fnName];
+        if (typeof original !== 'function' || original.__ssuWrapped) return;
+        const wrapped = function (...args) {
+          const result = original.apply(this, args);
+          notifyRouteChange();
+          return result;
+        };
+        wrapped.__ssuWrapped = true;
+        history[fnName] = wrapped;
+      };
+      wrap('pushState');
+      wrap('replaceState');
+    } catch (_) {}
+
+    window.addEventListener('popstate', notifyRouteChange);
+    window.addEventListener('hashchange', notifyRouteChange);
+
+    // 2) Belt-and-suspenders: watch <head> and <body> directly in case the
+    // site rebuilds them via plain DOM mutation without touching history
+    // (e.g. a "next chapter" button that swaps content via fetch(), with
+    // no URL change at all). A MutationObserver is cheap when idle and
+    // only reacts to actual childList changes.
+    const recheck = debounce(ensureUiPresent, 150);
+
+    if (document.head) {
+      new MutationObserver(recheck).observe(document.head, { childList: true });
+    }
+    if (document.body) {
+      new MutationObserver(recheck).observe(document.body, { childList: true, subtree: false });
+    }
+  }
+
+  function debounce(fn, wait) {
+    let t = null;
+    return function (...args) {
+      clearTimeout(t);
+      t = setTimeout(() => fn.apply(this, args), wait);
+    };
+  }
+
+  // ══════════════════════════════════════════════════════════════════════════
   // Init
   // ══════════════════════════════════════════════════════════════════════════
 
@@ -1727,6 +1814,7 @@ blockquote p {
     ACTIVE_PRESET_ID = PresetStore.resolveActiveId();
     Logger.setConfig(activeConfig().logging);
     buildToolbar();
+    watchForSpaNavigation();
 
     try {
       if (typeof GM_registerMenuCommand === 'function') {
