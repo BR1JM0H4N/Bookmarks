@@ -6,7 +6,7 @@ try{S=JSON.parse(localStorage.getItem(KEY)||'{}')||{};}catch(x){S={};}
 S.visited=S.visited||{};
 S.i=S.i||0;
 function save(){try{localStorage.setItem(KEY,JSON.stringify(S));}catch(x){}}
-var urls=[],i=0,tid=0,tipId=0,full=false,saved=null,cur=0,frames=[],showFn=null;
+var urls=[],i=0,tid=0,tipId=0,full=false,saved=null,cur=0,frames=[],showFn=null,labels=[],closeQ=null;
 function mk(tag,cls,parent,txt){
 var e=document.createElement(tag);
 if(cls)e.className=cls;
@@ -44,6 +44,18 @@ st.textContent=[
 '.clv-ft{display:flex;gap:8px;padding:10px;background:var(--bar);flex:none}',
 '.clv-ft .clv-b{flex:1}',
 '.clv-ft .clv-ic{flex:none}',
+'.clv-q{position:absolute;inset:0;z-index:3;display:none;flex-direction:column;background:var(--bg);color:var(--tx)}',
+'.clv-q.on{display:flex}',
+'.clv-qh{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:10px 12px;background:var(--bar);font-weight:700;font-size:15px;flex:none}',
+'.clv-ql{flex:1;min-height:0;overflow-y:auto;padding:6px;display:flex;flex-direction:column}',
+'.clv-qi{display:flex;align-items:center;gap:10px;flex:none;border:0;border-radius:10px;padding:10px 12px;margin:0 0 4px;background:transparent;color:var(--tx);font-size:14px;text-align:left;cursor:pointer}',
+'.clv-qi:hover{background:rgba(255,255,255,.07)}',
+'.clv-qi.cur{background:var(--a1);color:#fff}',
+'.clv-qn{flex:none;min-width:30px;color:var(--mut);font-weight:700}',
+'.clv-qi.cur .clv-qn{color:#fff}',
+'.clv-qt{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+'.clv-qv{flex:none;color:var(--ok);font-weight:700}',
+'.clv-qi.cur .clv-qv{color:#fff}',
 '@keyframes clvs{to{transform:rotate(360deg)}}',
 '@keyframes clvb{from{transform:translateY(0);opacity:.5}to{transform:translateY(-8px);opacity:1}}',
 '@media (prefers-reduced-motion:reduce){.clv-s,.clv-dt span{animation-duration:2s}}'
@@ -63,7 +75,7 @@ window.__clv=destroy;
 kh=function(e){
 var t=e.target&&e.target.tagName;
 if(t==='INPUT'||t==='TEXTAREA')return;
-if(e.key==='Escape'){destroy();return;}
+if(e.key==='Escape'){if(closeQ&&closeQ())return;destroy();return;}
 if(!showFn)return;
 if(e.key==='ArrowRight'){e.preventDefault();showFn(i+1);}
 else if(e.key==='ArrowLeft'){e.preventDefault();showFn(i-1);}
@@ -72,12 +84,15 @@ document.addEventListener('keydown',kh,true);
 function collect(){
 var kws=['#comment','mentioned'];
 var seen={},out=[];
+labels=[];
 document.querySelectorAll('a[href]').forEach(function(a){
 var h=a.href,hl=h.toLowerCase(),t=(a.textContent||'').toLowerCase();
 var ok=kws.some(function(k){return hl.indexOf(k)>-1||t.indexOf(k)>-1;});
 if(!ok||seen[h])return;
 seen[h]=1;
 out.push(h);
+var tx=(a.textContent||'').replace(/\s+/g,' ').trim();
+labels.push((tx||h.split('/').slice(3).join('/')).slice(0,90));
 });
 return out;
 }
@@ -121,9 +136,11 @@ mk('span','',dt);mk('span','',dt);mk('span','',dt);
 var tp=mk('div','clv-t',ld);
 var ft=mk('div','clv-ft',box);
 var pv=mk('button','clv-b clv-g',ft,'◀ Prev');
+var qb=mk('button','clv-b clv-g clv-ic',ft,'☰');
 var nx=mk('button','clv-b',ft,'Next ▶');
 var op=mk('button','clv-b clv-g clv-ic',ft,'↗');
 var rs=mk('button','clv-b clv-g clv-ic',ft,'⟲');
+qb.title='Show queue';
 op.title='Open in new tab';
 rs.title='Restart from first link';
 var tips=['Fetching the comment…','Scrolling to the good part…','Almost there…','Untangling the web…','Warming up the pixels…'];
@@ -178,6 +195,33 @@ tid=setTimeout(done,6000);
 }
 }
 showFn=show;
+var qp=mk('div','clv-q',fr);
+var qh=mk('div','clv-qh',qp);
+var qt=mk('span','',qh);
+var qx=mk('button','clv-b clv-g clv-ic',qh,'✕');
+var ql=mk('div','clv-ql',qp);
+function openQ(){
+qt.textContent='Queue · '+urls.length+' links';
+ql.textContent='';
+var curEl=null;
+urls.forEach(function(u,n){
+var it=mk('button','clv-qi'+(n===i?' cur':''),ql);
+mk('span','clv-qn',it,String(n+1));
+mk('span','clv-qt',it,labels[n]||u);
+if(S.visited[u])mk('span','clv-qv',it,'✓');
+it.onclick=function(){qp.classList.remove('on');show(n);};
+if(n===i)curEl=it;
+});
+qp.classList.add('on');
+if(curEl)curEl.scrollIntoView({block:'center'});
+}
+closeQ=function(){
+if(!qp.classList.contains('on'))return false;
+qp.classList.remove('on');
+return true;
+};
+qb.onclick=function(){if(!closeQ())openQ();};
+qx.onclick=closeQ;
 pv.onclick=function(){show(i-1);};
 nx.onclick=function(){show(i+1);};
 op.onclick=function(){window.open(urls[i],'_blank');};
