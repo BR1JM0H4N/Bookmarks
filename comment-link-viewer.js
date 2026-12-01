@@ -4,8 +4,6 @@ var KEY='clv:'+location.origin+location.pathname;
 var S={};
 try{S=JSON.parse(localStorage.getItem(KEY)||'{}')||{};}catch(x){S={};}
 S.visited=S.visited||{};
-S.kw=S.kw||'#comment, mentioned';
-S.user=S.user||'';
 S.dark=S.dark!==false;
 S.i=S.i||0;
 function save(){try{localStorage.setItem(KEY,JSON.stringify(S));}catch(x){}}
@@ -22,11 +20,6 @@ st.textContent=[
 '.clv{--bg:#ffffff;--bar:#eef1f5;--tx:#1a1d21;--ac:#2f6df6;--bd:#cfd6df}',
 '.clv-d{--bg:#14161a;--bar:#1e2229;--tx:#e8eaed;--ac:#5b8cff;--bd:#2f3640}',
 '.clv *{box-sizing:border-box;font-family:system-ui,-apple-system,Segoe UI,sans-serif}',
-'.clv-m{position:fixed;inset:0;z-index:2147483646;background:rgba(0,0,0,.55);display:flex;align-items:center;justify-content:center}',
-'.clv-c{background:var(--bg);color:var(--tx);border-radius:14px;padding:20px;width:min(92vw,380px);box-shadow:0 10px 40px rgba(0,0,0,.4);display:flex;flex-direction:column;gap:10px}',
-'.clv-c h3{margin:0 0 4px;font-size:18px;color:var(--tx)}',
-'.clv-c label{font-size:12px;opacity:.7;color:var(--tx)}',
-'.clv-c input{padding:10px;border-radius:8px;border:1px solid var(--bd);background:var(--bar);color:var(--tx);font-size:16px}',
 '.clv-b{border:0;border-radius:8px;padding:10px 14px;font-size:15px;font-weight:600;cursor:pointer;background:var(--ac);color:#fff}',
 '.clv-g{background:var(--bar);color:var(--tx)}',
 '.clv-b:disabled{opacity:.35;cursor:default}',
@@ -61,57 +54,16 @@ delete window.__clv;
 }
 window.__clv=destroy;
 function collect(){
-var kws=S.kw.split(',').map(function(s){return s.trim().toLowerCase();}).filter(Boolean);
-var u=S.user.trim().toLowerCase();
+var kws=['#comment','mentioned'];
 var seen={},out=[];
 document.querySelectorAll('a[href]').forEach(function(a){
 var h=a.href,hl=h.toLowerCase(),t=(a.textContent||'').toLowerCase();
 var ok=kws.some(function(k){return hl.indexOf(k)>-1||t.indexOf(k)>-1;});
 if(!ok||seen[h])return;
-if(u){
-var el=a,hit=false;
-for(var d=0;d<6&&el;d++){
-el=el.parentElement;
-if(el&&el.textContent.length<3000&&el.textContent.toLowerCase().indexOf(u)>-1){hit=true;break;}
-}
-if(!hit)return;
-}
 seen[h]=1;
 out.push(h);
 });
 return out;
-}
-function setup(){
-var m=mk('div','clv-m',root),c=mk('div','clv-c',m);
-mk('h3','',c,'Comment link viewer');
-mk('label','',c,'Keywords (comma separated, matched in link or text)');
-var k=mk('input','',c);
-k.value=S.kw;
-mk('label','',c,'Only from user (optional)');
-var u=mk('input','',c);
-u.value=S.user;
-u.placeholder='username';
-var info=mk('div','',c);
-info.style.fontSize='12px';
-info.style.opacity='.7';
-var vc=Object.keys(S.visited).length;
-info.textContent=vc?('Saved: '+vc+' visited, resume at link '+(S.i+1)):'No saved progress yet';
-var b1=mk('button','clv-b',c,vc?'Resume':'Start');
-var b2=vc?mk('button','clv-b clv-g',c,'Start over'):null;
-var b3=mk('button','clv-b clv-g',c,'Cancel');
-function run(fresh){
-S.kw=k.value;
-S.user=u.value;
-if(fresh){S.visited={};S.i=0;}
-save();
-urls=collect();
-if(!urls.length){alert('No matching links found. Try different keywords or clear the user filter.');return;}
-m.remove();
-viewer(Math.min(S.i,urls.length-1));
-}
-b1.onclick=function(){run(false);};
-if(b2)b2.onclick=function(){run(true);};
-b3.onclick=destroy;
 }
 function viewer(start){
 var w=Math.min(innerWidth*0.96,1100),h=Math.min(innerHeight*0.8,900);
@@ -136,6 +88,7 @@ var ft=mk('div','clv-ft',box);
 var pv=mk('button','clv-b',ft,'◀ Prev');
 var nx=mk('button','clv-b',ft,'Next ▶');
 var op=mk('button','clv-b clv-g',ft,'↗ Open');
+var rs=mk('button','clv-b clv-g',ft,'⟲ Restart');
 var th=mk('button','clv-b clv-g',ft,S.dark?'☀':'☾');
 var tips=['Fetching the comment…','Scrolling to the good part…','Almost there…','Untangling the web…','Warming up the pixels…'];
 function startTips(){
@@ -179,6 +132,7 @@ th.textContent=S.dark?'☀':'☾';
 save();
 };
 x.onclick=destroy;
+rs.onclick=function(){S.visited={};save();show(0);};
 mx.onclick=function(){
 if(!full){
 saved=[box.style.left,box.style.top,box.style.width,box.style.height,box.style.borderRadius];
@@ -217,5 +171,7 @@ else if(e.key==='Escape'){destroy();}
 document.addEventListener('keydown',kh,true);
 show(start);
 }
-setup();
+urls=collect();
+if(!urls.length){alert('No relevant links found!');destroy();return;}
+viewer(Math.min(S.i,urls.length-1));
 })();
