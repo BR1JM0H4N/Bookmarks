@@ -150,7 +150,12 @@ tp.textContent=tips[0];
 clearInterval(tipId);
 tipId=setInterval(function(){n=n+1<tips.length?n+1:0;tp.textContent=tips[n];},1300);
 }
-function load(f,u){f.url=u;f.ok=false;f.el.src=u;}
+function load(f,u){
+var same=f.ok&&f.url.split('#')[0]===u.split('#')[0];
+f.url=u;
+f.ok=same;
+f.el.src=u;
+}
 function prefetch(){
 var nu=urls[i+1];
 if(!nu)return;
